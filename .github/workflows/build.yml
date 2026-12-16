@@ -1,0 +1,51 @@
+name: Build APK
+on: workflow_dispatch
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Apply patch
+        run: git apply --verbose visual-stars.patch
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Install Android SDK parts
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+
+      - name: Build only for arm64
+        run: |
+          sed -i 's/abiFilters "armeabi-v7a", "arm64-v8a", "x86", "x86_64"/abiFilters "arm64-v8a"/' TMessagesProj_AppStandalone/build.gradle
+          sed -i '0,/minSdkVersion 23/s//minSdkVersion 23\n        ndk { abiFilters "arm64-v8a" }/' TMessagesProj/build.gradle
+
+      - name: Restore signing key
+        uses: actions/cache@v4
+        with:
+          path: TMessagesProj/config/release.keystore
+          key: signing-key-v1
+
+      - name: Create signing key if missing
+        run: |
+          test -f TMessagesProj/config/release.keystore || keytool -genkeypair -keystore TMessagesProj/config/release.keystore -storepass android -keypass android -alias androidkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Visual"
+
+      - name: Build
+        run: bash ./gradlew :TMessagesProj_AppStandalone:assembleAfatStandalone -PAPP_PACKAGE=com.owpengram.messenger.visual --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: TMessagesProj_AppStandalone/build/outputs/apk/afat/standalone/app.apk
+          
