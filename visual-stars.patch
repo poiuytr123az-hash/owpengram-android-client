@@ -7,7 +7,7 @@ index 373e4235..51f5bc68 100644
                          }
                      }
 +                    if (org.telegram.owpengram.VisualStars.isVisualAction(action)) {
-+                        messageText = TextUtils.concat(messageText, "\n(визуальная покупка)");
++                        messageText = TextUtils.concat(messageText, "\n( )");
 +                    }
                  } else if (messageOwner.action instanceof TLRPC.TL_messageActionGiftStars) {
                      if (fromObject instanceof TLRPC.User && ((TLRPC.User) fromObject).self) {
