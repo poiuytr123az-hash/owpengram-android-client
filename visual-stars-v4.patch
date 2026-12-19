@@ -1,0 +1,1395 @@
+diff --git a/TMessagesProj/src/main/java/org/telegram/owpengram/VisualStars.java b/TMessagesProj/src/main/java/org/telegram/owpengram/VisualStars.java
+new file mode 100644
+index 00000000..92f28b05
+--- /dev/null
++++ b/TMessagesProj/src/main/java/org/telegram/owpengram/VisualStars.java
+@@ -0,0 +1,641 @@
++package org.telegram.owpengram;
++
++import android.content.Context;
++import android.content.SharedPreferences;
++import android.util.Base64;
++
++import org.telegram.messenger.ApplicationLoader;
++import org.telegram.messenger.DialogObject;
++import org.telegram.messenger.NotificationCenter;
++import org.telegram.messenger.UserConfig;
++import org.telegram.messenger.utils.tlutils.AmountUtils;
++import org.telegram.tgnet.SerializedData;
++import org.telegram.tgnet.TLRPC;
++import org.telegram.tgnet.tl.TL_stars;
++import org.telegram.ui.Stars.StarsController;
++
++import java.util.ArrayList;
++import java.util.HashSet;
++import java.util.List;
++
++/** Local-only stars, Gram and gifts. Nothing here is sent to the server. */
++public final class VisualStars {
++    private static final long NANO = 1_000_000_000L;
++
++    private static SharedPreferences prefs(int account) {
++        return ApplicationLoader.applicationContext.getSharedPreferences(
++            "visual_stars_" + UserConfig.getInstance(account).getClientUserId(), Context.MODE_PRIVATE);
++    }
++
++    public static boolean isEnabled(int account) {
++        return prefs(account).getBoolean("enabled", false);
++    }
++
++    public static void setEnabled(int account, boolean value) {
++        prefs(account).edit().putBoolean("enabled", value).apply();
++        changed(account);
++    }
++
++    /** local "X bought a gift for you" message in the chat with the other person */
++    public static boolean isChatMessageEnabled(int account) {
++        return prefs(account).getBoolean("chat_message", true);
++    }
++
++    public static void setChatMessageEnabled(int account, boolean value) {
++        prefs(account).edit().putBoolean("chat_message", value).apply();
++    }
++
++    // ---------------------------------------------------------------- balances
++
++    public static long getBalance(int account) {
++        return prefs(account).getLong("balance", 0);
++    }
++
++    public static void setBalance(int account, long value) {
++        prefs(account).edit().putLong("balance", Math.max(0, value)).apply();
++        changed(account);
++    }
++
++    /** Gram (TON) balance in nano units, 1 Gram = 1 000 000 000. */
++    public static long getTonNano(int account) {
++        return prefs(account).getLong("ton_nano", 0);
++    }
++
++    public static void setTonNano(int account, long value) {
++        prefs(account).edit().putLong("ton_nano", Math.max(0, value)).apply();
++        changed(account);
++    }
++
++    /** What the gift costs in the given currency; a missing TON price is converted from the Stars price. */
++    public static AmountUtils.Amount price(TL_stars.StarGift gift, AmountUtils.Currency currency) {
++        AmountUtils.Amount a = gift.getResellAmount(currency);
++        if (a != null && !a.isZero()) return a;
++        AmountUtils.Amount stars = gift.getResellAmount(AmountUtils.Currency.STARS);
++        if (stars == null || stars.isZero()) return a;
++        return stars.convertTo(currency);
++    }
++
++    public static boolean canPay(int account, AmountUtils.Amount cost) {
++        if (cost == null) return false;
++        if (cost.currency == AmountUtils.Currency.TON) {
++            return cost.asNano() <= getTonNano(account);
++        }
++        return cost.asDecimal() <= getBalance(account);
++    }
++
++    private static void pay(int account, AmountUtils.Amount cost) {
++        if (cost.currency == AmountUtils.Currency.TON) {
++            prefs(account).edit().putLong("ton_nano", Math.max(0, getTonNano(account) - cost.asNano())).apply();
++        } else {
++            prefs(account).edit().putLong("balance", Math.max(0, getBalance(account) - cost.asDecimal())).apply();
++        }
++    }
++
++    private static void refund(int account, AmountUtils.Amount cost) {
++        if (cost.currency == AmountUtils.Currency.TON) {
++            prefs(account).edit().putLong("ton_nano", Math.min(Long.MAX_VALUE / 2, getTonNano(account) + cost.asNano())).apply();
++        } else {
++            prefs(account).edit().putLong("balance", Math.min(1_000_000_000_000_000_000L, getBalance(account) + cost.asDecimal())).apply();
++        }
++    }
++
++    // ---------------------------------------------------------------- own gifts
++
++    public static ArrayList<TL_stars.SavedStarGift> getGifts(int account) {
++        return readGifts(account, "gifts");
++    }
++
++    private static ArrayList<TL_stars.SavedStarGift> readGifts(int account, String key) {
++        ArrayList<TL_stars.SavedStarGift> list = new ArrayList<>();
++        for (String item : prefs(account).getString(key, "").split(";")) {
++            if (item.isEmpty()) continue;
++            try {
++                SerializedData data = new SerializedData(Base64.decode(item, Base64.NO_WRAP));
++                list.add(TL_stars.SavedStarGift.TLdeserialize(data, data.readInt32(true), true));
++                data.cleanup();
++            } catch (Exception e) {
++                org.telegram.messenger.FileLog.e(e);
++            }
++        }
++        return list;
++    }
++
++    private static void writeGifts(int account, List<TL_stars.SavedStarGift> list) {
++        writeGifts(account, "gifts", list);
++    }
++
++    private static void writeGifts(int account, String key, List<TL_stars.SavedStarGift> list) {
++        StringBuilder sb = new StringBuilder();
++        for (TL_stars.SavedStarGift g : list) {
++            SerializedData out = new SerializedData();
++            g.serializeToStream(out);
++            if (sb.length() > 0) sb.append(';');
++            sb.append(Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP));
++        }
++        if (sb.length() == 0) {
++            prefs(account).edit().remove(key).apply();
++        } else {
++            prefs(account).edit().putString(key, sb.toString()).apply();
++        }
++    }
++
++    // ---------------------------------------------------------------- gifts given to other people
++
++    private static String givenKey(long dialogId) {
++        return "given_" + dialogId;
++    }
++
++    /** Gifts that were handed to this person; shown in their profile, on this phone only. */
++    public static ArrayList<TL_stars.SavedStarGift> getGiven(int account, long dialogId) {
++        return readGifts(account, givenKey(dialogId));
++    }
++
++    private static void addGiven(int account, long toDialogId, TL_stars.StarGift gift) {
++        if (toDialogId <= 0) return;
++        TLRPC.TL_peerUser me = new TLRPC.TL_peerUser();
++        me.user_id = UserConfig.getInstance(account).getClientUserId();
++        TL_stars.TL_savedStarGift saved = new TL_stars.TL_savedStarGift();
++        saved.flags = 2 | 2048;
++        saved.from_id = me;
++        saved.date = (int) (System.currentTimeMillis() / 1000);
++        saved.gift = gift;
++        saved.saved_id = -System.currentTimeMillis(); // negative = local
++        ArrayList<TL_stars.SavedStarGift> list = getGiven(account, toDialogId);
++        list.add(0, saved);
++        writeGifts(account, givenKey(toDialogId), list);
++        StarsController.getInstance(account).invalidateProfileGifts(toDialogId);
++    }
++
++    /** Takes a given gift back out of whoever's profile it was shown in. */
++    private static void removeGivenById(int account, long giftId) {
++        for (String key : new ArrayList<>(prefs(account).getAll().keySet())) {
++            if (!key.startsWith("given_")) continue;
++            final ArrayList<TL_stars.SavedStarGift> list = readGifts(account, key);
++            boolean changed = false;
++            for (int i = list.size() - 1; i >= 0; i--) {
++                if (list.get(i).gift instanceof TL_stars.TL_starGiftUnique && list.get(i).gift.id == giftId) {
++                    list.remove(i);
++                    changed = true;
++                }
++            }
++            if (changed) {
++                writeGifts(account, key, list);
++                try {
++                    StarsController.getInstance(account).invalidateProfileGifts(Long.parseLong(key.substring(6)));
++                } catch (NumberFormatException ignore) {}
++            }
++        }
++    }
++
++    public interface Editor {
++        void edit(TL_stars.SavedStarGift gift);
++    }
++
++    /** Changes one stored visual gift (found by its negative saved_id) and saves the list. */
++    public static boolean updateGift(int account, long savedId, Editor editor) {
++        ArrayList<TL_stars.SavedStarGift> list = getGifts(account);
++        for (TL_stars.SavedStarGift g : list) {
++            if (g.saved_id == savedId) {
++                editor.edit(g);
++                writeGifts(account, list);
++                reload(account);
++                return true;
++            }
++        }
++        return false;
++    }
++
++    private static TL_stars.SavedStarGift removeGift(int account, long savedId) {
++        ArrayList<TL_stars.SavedStarGift> list = getGifts(account);
++        for (int i = 0; i < list.size(); i++) {
++            if (list.get(i).saved_id == savedId) {
++                TL_stars.SavedStarGift removed = list.remove(i);
++                writeGifts(account, list);
++                reload(account);
++                return removed;
++            }
++        }
++        return null;
++    }
++
++    /** Lists the gift for sale (price) or takes it off sale (null). Purely local. */
++    public static void setResell(int account, long savedId, AmountUtils.Amount price) {
++        updateGift(account, savedId, g -> applyResell(g.gift, price));
++        addHistory(account, price == null ? "unlist" : "sell", name(findGiftById(account, savedId)), price, 0);
++    }
++
++    /** The same change the real client makes to the gift object after a successful updateStarGiftPrice. */
++    public static void applyResell(TL_stars.StarGift gift, AmountUtils.Amount price) {
++        if (!(gift instanceof TL_stars.TL_starGiftUnique)) return;
++        final TL_stars.TL_starGiftUnique u = (TL_stars.TL_starGiftUnique) gift;
++        if (price == null) {
++            u.flags &= ~16;
++            u.resale_ton_only = false;
++            u.resell_amount = null;
++        } else {
++            u.flags |= 16;
++            u.resale_ton_only = price.currency == AmountUtils.Currency.TON;
++            u.resell_amount = new ArrayList<>();
++            u.resell_amount.add(price.convertTo(AmountUtils.Currency.STARS).toTl());
++            u.resell_amount.add(price.convertTo(AmountUtils.Currency.TON).toTl());
++        }
++    }
++
++    public static void setUnsaved(int account, long savedId, boolean unsaved) {
++        updateGift(account, savedId, g -> g.unsaved = unsaved);
++    }
++
++    private static TL_stars.StarGift findGiftById(int account, long savedId) {
++        for (TL_stars.SavedStarGift g : getGifts(account)) {
++            if (g.saved_id == savedId) return g.gift;
++        }
++        return null;
++    }
++
++    private static TL_stars.StarGift copy(TL_stars.StarGift gift) {
++        SerializedData copy = new SerializedData();
++        gift.serializeToStream(copy);
++        SerializedData in = new SerializedData(copy.toByteArray());
++        return TL_stars.StarGift.TLdeserialize(in, in.readInt32(false), false);
++    }
++
++    public static String name(TL_stars.StarGift gift) {
++        if (gift instanceof TL_stars.TL_starGiftUnique) {
++            return gift.title + " #" + gift.num;
++        }
++        return "?";
++    }
++
++    // ---------------------------------------------------------------- purchases
++
++    public static boolean buy(int account, TL_stars.TL_starGiftUnique gift) {
++        return buy(account, gift, AmountUtils.Currency.STARS);
++    }
++
++    public static boolean buy(int account, TL_stars.TL_starGiftUnique gift, AmountUtils.Currency currency) {
++        final AmountUtils.Amount cost = price(gift, currency);
++        if (!canPay(account, cost)) return false;
++
++        TL_stars.StarGift owned = copy(gift);
++        TLRPC.TL_peerUser me = new TLRPC.TL_peerUser();
++        me.user_id = UserConfig.getInstance(account).getClientUserId();
++        // like after a real resale, the sheet shows "From <previous owner>"
++        final TLRPC.Peer previousOwner = gift.owner_id;
++        if (owned instanceof TL_stars.TL_starGiftUnique) {
++            ((TL_stars.TL_starGiftUnique) owned).owner_id = me;
++            owned.resell_amount = null;
++        }
++
++        TL_stars.TL_savedStarGift saved = new TL_stars.TL_savedStarGift();
++        saved.flags = 2 | 2048;
++        saved.from_id = previousOwner != null ? previousOwner : me;
++        saved.date = (int) (System.currentTimeMillis() / 1000);
++        saved.gift = owned;
++        // a negative saved_id is what marks a gift as visual everywhere (see isVisual)
++        saved.saved_id = -System.currentTimeMillis();
++
++        ArrayList<TL_stars.SavedStarGift> list = getGifts(account);
++        list.add(0, saved);
++        writeGifts(account, list);
++        pay(account, cost);
++        hide(account, gift.id);
++        addHistory(account, "buy", name(gift), cost, gift.id, owned, previousOwner != null ? DialogObject.getPeerDialogId(previousOwner) : 0);
++        changed(account);
++        reload(account);
++        refreshTransactions(account);
++        VisualStarsChat.onBought(account, owned, previousOwner, cost, saved.saved_id);
++        return true;
++    }
++
++    /** Buying a lot as a gift for somebody else: the money goes, the gift is gone, the chat shows it. */
++    public static boolean sendTo(int account, TL_stars.TL_starGiftUnique gift, long toDialogId, AmountUtils.Currency currency) {
++        final AmountUtils.Amount cost = price(gift, currency);
++        if (!canPay(account, cost)) return false;
++
++        TL_stars.StarGift sent = copy(gift);
++        if (sent instanceof TL_stars.TL_starGiftUnique) {
++            TLRPC.TL_peerUser to = new TLRPC.TL_peerUser();
++            to.user_id = toDialogId;
++            ((TL_stars.TL_starGiftUnique) sent).owner_id = to;
++            sent.resell_amount = null;
++        }
++        pay(account, cost);
++        hide(account, gift.id);
++        addGiven(account, toDialogId, sent);
++        addHistory(account, "send", name(gift), cost, gift.id, sent, toDialogId);
++        changed(account);
++        reload(account);
++        refreshTransactions(account);
++        VisualStarsChat.onSent(account, sent, toDialogId, cost);
++        return true;
++    }
++
++    /** Takes a gift out of somebody's profile into your own (local only). The person keeps nothing on your screen. */
++    public static void take(int account, TL_stars.TL_starGiftUnique gift, long fromDialogId) {
++        TL_stars.StarGift owned = copy(gift);
++        TLRPC.TL_peerUser me = new TLRPC.TL_peerUser();
++        me.user_id = UserConfig.getInstance(account).getClientUserId();
++        final TLRPC.Peer previousOwner = gift.owner_id;
++        if (owned instanceof TL_stars.TL_starGiftUnique) {
++            ((TL_stars.TL_starGiftUnique) owned).owner_id = me;
++            owned.resell_amount = null;
++        }
++        TL_stars.TL_savedStarGift saved = new TL_stars.TL_savedStarGift();
++        saved.flags = 2 | 2048;
++        saved.from_id = previousOwner != null ? previousOwner : me;
++        saved.date = (int) (System.currentTimeMillis() / 1000);
++        saved.gift = owned;
++        saved.saved_id = -System.currentTimeMillis();
++        ArrayList<TL_stars.SavedStarGift> list = getGifts(account);
++        list.add(0, saved);
++        writeGifts(account, list);
++        hide(account, gift.id);
++        addHistory(account, "take", name(gift), null, gift.id, owned, fromDialogId);
++        changed(account);
++        reload(account);
++        StarsController.getInstance(account).invalidateProfileGifts(fromDialogId);
++        VisualStarsChat.onTaken(account, owned, fromDialogId, saved.saved_id);
++    }
++
++    /** Gives one of the own visual gifts away. */
++    public static void transferTo(int account, long savedId, long toDialogId) {
++        final TL_stars.SavedStarGift removed = removeGift(account, savedId);
++        if (removed == null) return;
++        TL_stars.StarGift sent = copy(removed.gift);
++        if (sent instanceof TL_stars.TL_starGiftUnique) {
++            TLRPC.TL_peerUser to = new TLRPC.TL_peerUser();
++            to.user_id = toDialogId;
++            ((TL_stars.TL_starGiftUnique) sent).owner_id = to;
++            sent.resell_amount = null;
++        }
++        addGiven(account, toDialogId, sent);
++        addHistory(account, "transfer", name(removed.gift), null, 0);
++        VisualStarsChat.onTransferred(account, sent, toDialogId);
++    }
++
++    /** Gives the money back and puts the lot back where it was. Works for purchases and sent gifts. */
++    public static boolean undo(int account, HistoryEntry e) {
++        if (!"buy".equals(e.type) && !"send".equals(e.type) && !"take".equals(e.type)) return false;
++        if (e.giftId == 0) return false;
++        if ("buy".equals(e.type) || "take".equals(e.type)) {
++            ArrayList<TL_stars.SavedStarGift> list = getGifts(account);
++            boolean removed = false;
++            for (int i = 0; i < list.size(); i++) {
++                TL_stars.StarGift g = list.get(i).gift;
++                if (g instanceof TL_stars.TL_starGiftUnique && g.id == e.giftId) {
++                    list.remove(i);
++                    removed = true;
++                    break;
++                }
++            }
++            if (removed) writeGifts(account, list);
++        }
++        if ("send".equals(e.type)) {
++            removeGivenById(account, e.giftId);
++        }
++        unhide(account, e.giftId);
++        if (e.peerId > 0) {
++            StarsController.getInstance(account).invalidateProfileGifts(e.peerId);
++        }
++        if (e.nano > 0) {
++            refund(account, AmountUtils.Amount.fromNano(e.nano, e.ton ? AmountUtils.Currency.TON : AmountUtils.Currency.STARS));
++        }
++        deleteHistory(account, e);
++        refreshTransactions(account);
++        changed(account);
++        reload(account);
++        return true;
++    }
++
++    /** Is this profile gift one of the local, visual ones. */
++    public static boolean isVisual(TL_stars.SavedStarGift gift) {
++        return gift != null && gift.saved_id < 0;
++    }
++
++    /** Is this chat service message a locally generated visual one (it points to a local gift). */
++    public static boolean isVisualAction(TLRPC.TL_messageActionStarGiftUnique action) {
++        return action != null && action.saved_id < 0;
++    }
++
++    // ---------------------------------------------------------------- hidden lots
++
++    /** Unique gifts bought with visual money: they stay hidden in the seller's profile and in the market, also after a restart. */
++    private static HashSet<Long> hidden(int account) {
++        HashSet<Long> set = new HashSet<>();
++        for (String s : prefs(account).getString("hidden", "").split(",")) {
++            if (s.isEmpty()) continue;
++            try {
++                set.add(Long.parseLong(s));
++            } catch (NumberFormatException ignore) {}
++        }
++        return set;
++    }
++
++    private static void writeHidden(int account, HashSet<Long> set) {
++        StringBuilder sb = new StringBuilder();
++        for (long id : set) {
++            if (sb.length() > 0) sb.append(',');
++            sb.append(id);
++        }
++        prefs(account).edit().putString("hidden", sb.toString()).apply();
++    }
++
++    public static void hide(int account, long giftId) {
++        HashSet<Long> set = hidden(account);
++        set.add(giftId);
++        writeHidden(account, set);
++    }
++
++    public static void unhide(int account, long giftId) {
++        HashSet<Long> set = hidden(account);
++        set.remove(giftId);
++        writeHidden(account, set);
++    }
++
++    public static boolean isHidden(int account, TL_stars.StarGift gift) {
++        return gift instanceof TL_stars.TL_starGiftUnique && hidden(account).contains(((TL_stars.TL_starGiftUnique) gift).id);
++    }
++
++    /** Server list without the gifts that were already bought visually. Never touches the local visual gifts. */
++    public static List<TL_stars.SavedStarGift> withoutHidden(int account, List<TL_stars.SavedStarGift> list) {
++        HashSet<Long> set = hidden(account);
++        if (set.isEmpty()) return list;
++        ArrayList<TL_stars.SavedStarGift> out = new ArrayList<>(list.size());
++        for (TL_stars.SavedStarGift g : list) {
++            if (g.gift instanceof TL_stars.TL_starGiftUnique && set.contains(((TL_stars.TL_starGiftUnique) g.gift).id)) continue;
++            out.add(g);
++        }
++        return out;
++    }
++
++    // ---------------------------------------------------------------- history
++
++    public static final class HistoryEntry {
++        public long time;
++        public String type;   // buy, send, transfer, sell, unlist
++        public String name;
++        public boolean ton;
++        public long nano;     // price in nano units of its currency (stars: stars * 1e9)
++        public long giftId;
++        public long peerId;   // seller (buy) or receiver (send)
++        public String gift;   // the gift, serialized (base64), for the transactions screen
++    }
++
++    private static final int HISTORY_MAX = 60;
++
++    private static String clean(String s) {
++        return s == null ? "" : s.replace('|', ' ').replace('\n', ' ').replace(';', ' ');
++    }
++
++    private static void addHistory(int account, String type, String name, AmountUtils.Amount price, long giftId) {
++        addHistory(account, type, name, price, giftId, null, 0);
++    }
++
++    private static String encodeGift(TL_stars.StarGift gift) {
++        if (gift == null) return "";
++        SerializedData out = new SerializedData();
++        gift.serializeToStream(out);
++        return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP);
++    }
++
++    private static TL_stars.StarGift decodeGift(String b64) {
++        if (b64 == null || b64.isEmpty()) return null;
++        try {
++            SerializedData in = new SerializedData(Base64.decode(b64, Base64.NO_WRAP));
++            return TL_stars.StarGift.TLdeserialize(in, in.readInt32(false), false);
++        } catch (Exception e) {
++            return null;
++        }
++    }
++
++    private static void addHistory(int account, String type, String name, AmountUtils.Amount price, long giftId, TL_stars.StarGift gift, long peerId) {
++        final String line = System.currentTimeMillis() + "|" + type + "|" + clean(name) + "|"
++            + (price != null && price.currency == AmountUtils.Currency.TON ? "T" : "S") + "|"
++            + (price != null ? price.asNano() : 0) + "|" + giftId + "|" + peerId + "|" + encodeGift(gift);
++        ArrayList<String> lines = historyLines(account);
++        lines.add(0, line);
++        while (lines.size() > HISTORY_MAX) lines.remove(lines.size() - 1);
++        writeHistory(account, lines);
++    }
++
++    private static ArrayList<String> historyLines(int account) {
++        ArrayList<String> out = new ArrayList<>();
++        for (String s : prefs(account).getString("history", "").split("\n")) {
++            if (!s.isEmpty()) out.add(s);
++        }
++        return out;
++    }
++
++    private static void writeHistory(int account, List<String> lines) {
++        StringBuilder sb = new StringBuilder();
++        for (String l : lines) {
++            if (sb.length() > 0) sb.append('\n');
++            sb.append(l);
++        }
++        prefs(account).edit().putString("history", sb.toString()).apply();
++    }
++
++    private static HistoryEntry parse(String line) {
++        String[] p = line.split("\\|", -1);
++        if (p.length < 6) return null;
++        try {
++            HistoryEntry e = new HistoryEntry();
++            e.peerId = p.length > 6 ? Long.parseLong(p[6]) : 0;
++            e.gift = p.length > 7 ? p[7] : "";
++            e.time = Long.parseLong(p[0]);
++            e.type = p[1];
++            e.name = p[2];
++            e.ton = "T".equals(p[3]);
++            e.nano = Long.parseLong(p[4]);
++            e.giftId = Long.parseLong(p[5]);
++            return e;
++        } catch (NumberFormatException ex) {
++            return null;
++        }
++    }
++
++    public static ArrayList<HistoryEntry> getHistory(int account) {
++        ArrayList<HistoryEntry> out = new ArrayList<>();
++        for (String l : historyLines(account)) {
++            HistoryEntry e = parse(l);
++            if (e != null) out.add(e);
++        }
++        return out;
++    }
++
++    private static void deleteHistory(int account, HistoryEntry e) {
++        ArrayList<String> lines = historyLines(account);
++        for (int i = 0; i < lines.size(); i++) {
++            HistoryEntry x = parse(lines.get(i));
++            if (x != null && x.time == e.time && x.giftId == e.giftId && x.type.equals(e.type)) {
++                lines.remove(i);
++                break;
++            }
++        }
++        writeHistory(account, lines);
++    }
++
++    /** Visual purchases as real-looking rows for the Stars / Gram "Transactions" lists (newest first). */
++    public static ArrayList<TL_stars.StarsTransaction> getTransactions(int account, boolean ton) {
++        final ArrayList<TL_stars.StarsTransaction> out = new ArrayList<>();
++        for (HistoryEntry e : getHistory(account)) {
++            if (!"buy".equals(e.type) && !"send".equals(e.type)) continue;
++            if (e.nano <= 0 || e.ton != ton || e.peerId <= 0) continue;
++            final TL_stars.StarGift gift = decodeGift(e.gift);
++            if (gift == null) continue;
++
++            final TL_stars.TL_starsTransaction t = new TL_stars.TL_starsTransaction();
++            t.id = "visual_" + e.time;
++            t.date = (int) (e.time / 1000);
++            final TL_stars.StarsAmount amount = AmountUtils.Amount.fromNano(e.nano, ton ? AmountUtils.Currency.TON : AmountUtils.Currency.STARS).toTl();
++            amount.amount = -amount.amount; // money left the balance
++            t.amount = amount;
++            final TLRPC.TL_peerUser user = new TLRPC.TL_peerUser();
++            user.user_id = e.peerId;
++            final TL_stars.TL_starsTransactionPeer peer = new TL_stars.TL_starsTransactionPeer();
++            peer.peer = user;
++            t.peer = peer;
++            t.stargift = gift;
++            t.stargift_resale = true;
++            out.add(t);
++        }
++        return out;
++    }
++
++    public static void clearHistory(int account) {
++        prefs(account).edit().remove("history").apply();
++    }
++
++    // ----------------------------------------------------------------
++
++    public static void clearGifts(int account) {
++        SharedPreferences.Editor editor = prefs(account).edit().remove("gifts").remove("hidden");
++        final ArrayList<String> keys = new ArrayList<>(prefs(account).getAll().keySet());
++        editor.apply();
++        for (String key : keys) {
++            if (key.startsWith("given_")) {
++                prefs(account).edit().remove(key).apply();
++                try {
++                    StarsController.getInstance(account).invalidateProfileGifts(Long.parseLong(key.substring(6)));
++                } catch (NumberFormatException ignore) {}
++            }
++        }
++        reload(account);
++    }
++
++    /** The Stars / Gram "Transactions" lists are rebuilt (with the visual rows) the next time they are opened. */
++    private static void refreshTransactions(int account) {
++        StarsController.getInstance(account).invalidateTransactions(false);
++        StarsController.getTonInstance(account).invalidateTransactions(false);
++    }
++
++    public static void reload(int account) {
++        StarsController c = StarsController.getInstance(account);
++        c.invalidateProfileGifts(0);
++        c.invalidateProfileGifts(UserConfig.getInstance(account).getClientUserId());
++    }
++
++    private static void changed(int account) {
++        NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.starBalanceUpdated);
++    }
++}
+diff --git a/TMessagesProj/src/main/java/org/telegram/owpengram/VisualStarsChat.java b/TMessagesProj/src/main/java/org/telegram/owpengram/VisualStarsChat.java
+new file mode 100644
+index 00000000..7c0e572e
+--- /dev/null
++++ b/TMessagesProj/src/main/java/org/telegram/owpengram/VisualStarsChat.java
+@@ -0,0 +1,125 @@
++package org.telegram.owpengram;
++
++import org.telegram.messenger.AndroidUtilities;
++import org.telegram.messenger.DialogObject;
++import org.telegram.messenger.MessageObject;
++import org.telegram.messenger.MessagesController;
++import org.telegram.messenger.MessagesStorage;
++import org.telegram.messenger.NotificationCenter;
++import org.telegram.messenger.NotificationsController;
++import org.telegram.messenger.UserConfig;
++import org.telegram.messenger.utils.tlutils.AmountUtils;
++import org.telegram.tgnet.ConnectionsManager;
++import org.telegram.tgnet.TLRPC;
++import org.telegram.tgnet.tl.TL_stars;
++
++import java.util.ArrayList;
++
++/**
++ * Local service messages for visual purchases, sent gifts and transfers.
++ * Everything is local: the message has a negative local id and is never sent anywhere.
++ */
++public final class VisualStarsChat {
++    /** a real resale lands a moment after the payment sheet closes; confetti plays first */
++    private static final long DELAY_MS = 1400;
++
++    /** "X bought you a gift for N Stars!" in the dialog with the previous owner. */
++    public static void onBought(int account, TL_stars.StarGift gift, TLRPC.Peer seller, AmountUtils.Amount cost, long savedId) {
++        if (seller == null) return;
++        final long sellerId = DialogObject.getPeerDialogId(seller);
++        if (!DialogObject.isUserDialog(sellerId)) return; // channels as sellers: skip
++
++        final TLRPC.TL_messageActionStarGiftUnique action = new TLRPC.TL_messageActionStarGiftUnique();
++        action.gift = gift;
++        action.saved = true;
++        action.from_id = seller;
++        // peer stays null: that is what makes the client print "X bought you a gift for N Stars!"
++        action.saved_id = savedId; // negative: the sheet opens the local gift instead of asking the server
++        action.resale_amount = cost.toTl();
++        post(account, sellerId, action, false, seller, true);
++    }
++
++    /** "You bought a gift for N Stars" in the dialog with the person who got the gift. */
++    public static void onSent(int account, TL_stars.StarGift gift, long toDialogId, AmountUtils.Amount cost) {
++        if (!DialogObject.isUserDialog(toDialogId)) return;
++        final TLRPC.TL_messageActionStarGiftUnique action = new TLRPC.TL_messageActionStarGiftUnique();
++        action.gift = gift;
++        action.from_id = me(account);
++        action.resale_amount = cost.toTl();
++        post(account, toDialogId, action, true, me(account), false);
++    }
++
++    /** "You transferred this gift" in the dialog with the new owner. */
++    public static void onTransferred(int account, TL_stars.StarGift gift, long toDialogId) {
++        if (!DialogObject.isUserDialog(toDialogId)) return;
++        final TLRPC.TL_messageActionStarGiftUnique action = new TLRPC.TL_messageActionStarGiftUnique();
++        action.gift = gift;
++        action.transferred = true;
++        action.from_id = me(account);
++        post(account, toDialogId, action, true, me(account), false);
++    }
++
++    /** Like a real transfer: the previous owner "transferred you a gift" card in the dialog with them. */
++    public static void onTaken(int account, TL_stars.StarGift gift, long fromDialogId, long savedId) {
++        if (!DialogObject.isUserDialog(fromDialogId)) return;
++        final TLRPC.TL_peerUser from = new TLRPC.TL_peerUser();
++        from.user_id = fromDialogId;
++
++        final TLRPC.TL_messageActionStarGiftUnique action = new TLRPC.TL_messageActionStarGiftUnique();
++        action.gift = gift;
++        action.transferred = true;
++        action.saved = true;
++        action.from_id = from;
++        action.saved_id = savedId; // negative: the sheet opens the local gift instead of asking the server
++        post(account, fromDialogId, action, false, from, false);
++    }
++
++    private static TLRPC.TL_peerUser me(int account) {
++        final TLRPC.TL_peerUser me = new TLRPC.TL_peerUser();
++        me.user_id = UserConfig.getInstance(account).getClientUserId();
++        return me;
++    }
++
++    private static void post(int account, long dialogId, TLRPC.MessageAction action, boolean out, TLRPC.Peer from, boolean notify) {
++        if (!VisualStars.isChatMessageEnabled(account)) return;
++        AndroidUtilities.runOnUIThread(() -> {
++            try {
++                final UserConfig uc = UserConfig.getInstance(account);
++                final TLRPC.TL_peerUser me = me(account);
++
++                final TLRPC.TL_messageService message = new TLRPC.TL_messageService();
++                message.flags = TLRPC.MESSAGE_FLAG_HAS_FROM_ID;
++                message.local_id = message.id = uc.getNewMessageId();
++                message.date = ConnectionsManager.getInstance(account).getCurrentTime();
++                message.out = out;
++                message.unread = !out;
++                message.from_id = from;
++                if (out) {
++                    final TLRPC.TL_peerUser to = new TLRPC.TL_peerUser();
++                    to.user_id = dialogId;
++                    message.peer_id = to;
++                } else {
++                    message.peer_id = me;
++                }
++                message.dialog_id = dialogId;
++                message.action = action;
++                uc.saveConfig(false);
++
++                final ArrayList<TLRPC.Message> messages = new ArrayList<>();
++                messages.add(message);
++                final ArrayList<MessageObject> objects = new ArrayList<>();
++                objects.add(new MessageObject(account, message, true, false));
++
++                MessagesStorage.getInstance(account).putMessages(messages, true, true, false, 0, 0, 0);
++                MessagesController.getInstance(account).updateInterfaceWithMessages(dialogId, objects, 0);
++                NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.dialogsNeedReload);
++                if (notify) {
++                    // banner / sound / unread badge, same path as an incoming message
++                    NotificationsController.getInstance(account).processNewMessages(objects, true, false, null);
++                }
++            } catch (Throwable t) {
++                org.telegram.messenger.FileLog.e(t);
++            }
++        }, DELAY_MS);
++    }
++}
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Gifts/ResaleGiftsFragment.java b/TMessagesProj/src/main/java/org/telegram/ui/Gifts/ResaleGiftsFragment.java
+index de2d29fd..6c74b2e8 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Gifts/ResaleGiftsFragment.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Gifts/ResaleGiftsFragment.java
+@@ -943,6 +943,7 @@ public class ResaleGiftsFragment extends BaseFragment implements FactorAnimator.
+ 
+         public final ArrayList<TL_stars.TL_starGiftUnique> gifts = new ArrayList<>();
+         private int totalCount;
++        private int hiddenSkipped; // lots already bought with visual stars
+ 
+         public final ArrayList<TL_stars.starGiftAttributeModel> modelAttributes = new ArrayList<>();
+         public final ArrayList<TL_stars.starGiftAttributeBackdrop> backdropAttributes = new ArrayList<>();
+@@ -1088,13 +1089,19 @@ public class ResaleGiftsFragment extends BaseFragment implements FactorAnimator.
+                     if (TextUtils.isEmpty(req.offset)) {
+                         first = true;
+                         gifts.clear();
++                        hiddenSkipped = 0;
+                     }
+                     for (TL_stars.StarGift starGift : r.gifts) {
+                         if (starGift instanceof TL_stars.TL_starGiftUnique) {
+                             final TL_stars.TL_starGiftUnique gift = (TL_stars.TL_starGiftUnique) starGift;
++                            if (org.telegram.owpengram.VisualStars.isHidden(account, gift)) {
++                                hiddenSkipped++;
++                                continue;
++                            }
+                             gifts.add(gift);
+                         }
+                     }
++                    totalCount = Math.max(0, r.count - hiddenSkipped);
+                     endReached = gifts.size() >= totalCount || TextUtils.isEmpty(r.next_offset);
+                     last_offset = r.next_offset;
+                     loading = false;
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java
+index a1689a57..cc2d612d 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java
+@@ -474,6 +474,12 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
+             }
+             presentFragment(new DebugSettingsActivity());
+         });
++        // hidden entry to the visual stars menu: long press on the version text
++        versionView.setOnLongClickListener(v -> {
++            v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
++            presentFragment(new VisualStarsActivity());
++            return true;
++        });
+ 
+         navigationBar = new View(context);
+ //        fragmentView.addView(navigationBar, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 0, Gravity.BOTTOM | Gravity.FILL_HORIZONTAL));
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Stars/StarGiftSheet.java b/TMessagesProj/src/main/java/org/telegram/ui/Stars/StarGiftSheet.java
+index d2ffcd59..8aab284b 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Stars/StarGiftSheet.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Stars/StarGiftSheet.java
+@@ -1099,7 +1099,7 @@ public class StarGiftSheet extends BottomSheetWithRecyclerListView implements No
+         final int[] containerLocation = new int[2];
+         container.getLocationInWindow(containerLocation);
+         ItemOptions.makeOptions(container, resourcesProvider, btn)
+-            .addIf(getUniqueGift() != null && isMineWithActions(currentAccount, DialogObject.getPeerDialogId(getUniqueGift().owner_id)) && giftsList instanceof StarsController.GiftsList && savedStarGift != null && getInputStarGift() != null, (savedStarGift != null && savedStarGift.pinned_to_top) ? R.drawable.msg_unpin : R.drawable.msg_pin, getString((savedStarGift != null && savedStarGift.pinned_to_top) ? R.string.Gift2Unpin : R.string.Gift2Pin), () -> {
++            .addIf(getUniqueGift() != null && isMineWithActions(currentAccount, DialogObject.getPeerDialogId(getUniqueGift().owner_id)) && giftsList instanceof StarsController.GiftsList && savedStarGift != null && getInputStarGift() != null && !isVisualGift(), (savedStarGift != null && savedStarGift.pinned_to_top) ? R.drawable.msg_unpin : R.drawable.msg_pin, getString((savedStarGift != null && savedStarGift.pinned_to_top) ? R.string.Gift2Unpin : R.string.Gift2Pin), () -> {
+                 if (savedStarGift.unsaved) {
+                     savedStarGift.unsaved = false;
+                     final StarsController.GiftsCollections collections = StarsController.getInstance(currentAccount).getProfileGiftCollectionsList(dialogId, false);
+@@ -1126,6 +1126,7 @@ public class StarGiftSheet extends BottomSheetWithRecyclerListView implements No
+                         .show();
+                 }
+             })
++            .addIf(canVisualTake(), R.drawable.msg_send, "Забрать себе", this::visualTake)
+             .addIf(canCraft(), R.drawable.outline_craft, getString(R.string.GiftCraft), () -> {
+                 openCrafting(true);
+             })
+@@ -1449,6 +1450,10 @@ public class StarGiftSheet extends BottomSheetWithRecyclerListView implements No
+     public void onUpdatePriceClick(View btn) {
+         final TL_stars.TL_starGiftUnique gift = getUniqueGift();
+         if (gift == null) return;
++        if (isVisualGift()) {
++            StarsIntroActivity.showGiftResellPriceSheet(getContext(), currentAccount, gift, null, (price, done) -> visualSetPrice(gift, price, done, false), resourcesProvider);
++            return;
++        }
+         StarsIntroActivity.showGiftResellPriceSheet(getContext(), currentAccount, gift, null, (price, done) -> {
+             final TL_stars.StarsAmount tlAmount = price.toTl();
+             final TL_stars.updateStarGiftPrice req = new TL_stars.updateStarGiftPrice();
+@@ -1490,6 +1495,10 @@ public class StarGiftSheet extends BottomSheetWithRecyclerListView implements No
+         }
+         final TL_stars.TL_starGiftUnique gift = getUniqueGift();
+         if (gift == null) return;
++        if (isVisualGift()) {
++            visualResell(gift);
++            return;
++        }
+         if (gift.resell_amount != null) {
+             new AlertDialog.Builder(getContext(), resourcesProvider)
+                 .setTitle(formatString(R.string.Gift2UnlistTitle, getGiftName()))
+@@ -6063,6 +6072,10 @@ public class StarGiftSheet extends BottomSheetWithRecyclerListView implements No
+ 
+     private void toggleShow() {
+         if (button.isLoading()) return;
++        if (isVisualGift()) {
++            visualToggleShow();
++            return;
++        }
+ 
+         final boolean saved;
+         final TLRPC.Document sticker;
+@@ -7812,6 +7825,10 @@ public class StarGiftSheet extends BottomSheetWithRecyclerListView implements No
+     }
+ 
+     public void doTransfer(long dialogId, Utilities.Callback<TLRPC.TL_error> done) {
++        if (isVisualGift()) {
++            visualTransfer(dialogId, done);
++            return;
++        }
+         final long transfer_stars;
+         final TL_stars.InputSavedStarGift inputStarGift = getInputStarGift();
+         final long fromDialogId;
+@@ -8009,12 +8026,180 @@ public class StarGiftSheet extends BottomSheetWithRecyclerListView implements No
+         performBuyPressed(gift, to, currency, null, true, null);
+     }
+ 
++    private boolean isVisualGift() {
++        if (savedStarGift != null) {
++            return org.telegram.owpengram.VisualStars.isVisual(savedStarGift);
++        }
++        if (messageObject != null && messageObject.messageOwner != null && messageObject.messageOwner.action instanceof TLRPC.TL_messageActionStarGiftUnique) {
++            return org.telegram.owpengram.VisualStars.isVisualAction((TLRPC.TL_messageActionStarGiftUnique) messageObject.messageOwner.action);
++        }
++        return false;
++    }
++
++    /** The menu item for a gift in somebody else's profile: take it into your own profile, locally. */
++    private boolean canVisualTake() {
++        final TL_stars.TL_starGiftUnique gift = getUniqueGift();
++        if (gift == null || savedStarGift == null || isVisualGift()) return false;
++        if (!org.telegram.owpengram.VisualStars.isEnabled(currentAccount)) return false;
++        final long ownerId = DialogObject.getPeerDialogId(gift.owner_id);
++        return ownerId != 0 && ownerId != UserConfig.getInstance(currentAccount).getClientUserId() && DialogObject.isUserDialog(ownerId);
++    }
++
++    private void visualTake() {
++        final TL_stars.TL_starGiftUnique gift = getUniqueGift();
++        if (gift == null) return;
++        final long ownerId = DialogObject.getPeerDialogId(gift.owner_id);
++        final String giftName = getGiftName();
++        org.telegram.owpengram.VisualStars.take(currentAccount, gift, ownerId);
++        dismiss();
++        final BaseFragment lastFragment = LaunchActivity.getSafeLastFragment();
++        if (lastFragment != null) {
++            BulletinFactory.of(lastFragment)
++                .createSimpleBulletin(R.raw.contact_check, "Подарок " + giftName + " теперь у вас")
++                .ignoreDetach()
++                .show();
++        }
++    }
++
++    private long visualSavedId() {
++        if (savedStarGift != null) {
++            return savedStarGift.saved_id;
++        }
++        return ((TLRPC.TL_messageActionStarGiftUnique) messageObject.messageOwner.action).saved_id;
++    }
++
++    /** Sell / change the price of a gift that exists only locally: same screens, no server request. */
++    private void visualSetPrice(TL_stars.TL_starGiftUnique gift, AmountUtils.Amount price, Runnable done, boolean announce) {
++        final long savedId = visualSavedId();
++        AndroidUtilities.runOnUIThread(() -> {
++            org.telegram.owpengram.VisualStars.setResell(currentAccount, savedId, price);
++            org.telegram.owpengram.VisualStars.applyResell(gift, price);
++            topView.setResellPrice(price != null ? price : AmountUtils.Amount.fromNano(0, AmountUtils.Currency.STARS));
++            if (onGiftUpdatedListener != null) {
++                onGiftUpdatedListener.run();
++            }
++            if (done != null) {
++                done.run();
++            }
++            if (announce) {
++                getBulletinFactory()
++                    .createSimpleBulletin(R.raw.contact_check, LocaleController.formatString(price != null ? R.string.Gift2ResaleEnable : R.string.Gift2ResaleDisable, getGiftName()))
++                    .show();
++            }
++        }, 500);
++    }
++
++    private void visualResell(TL_stars.TL_starGiftUnique gift) {
++        if (gift.resell_amount != null) {
++            new AlertDialog.Builder(getContext(), resourcesProvider)
++                .setTitle(formatString(R.string.Gift2UnlistTitle, getGiftName()))
++                .setMessage(getString(R.string.Gift2UnlistText))
++                .setPositiveButton(getString(R.string.Gift2ActionUnlist), (d, w) -> visualSetPrice(gift, null, null, true))
++                .setNegativeButton(getString(R.string.Cancel), null)
++                .show();
++        } else {
++            StarsIntroActivity.showGiftResellPriceSheet(getContext(), currentAccount, (price, done) -> visualSetPrice(gift, price, done, true), resourcesProvider);
++        }
++    }
++
++    private void visualTransfer(long toDialogId, Utilities.Callback<TLRPC.TL_error> done) {
++        final long savedId = visualSavedId();
++        final String giftName = getGiftName();
++        AndroidUtilities.runOnUIThread(() -> {
++            org.telegram.owpengram.VisualStars.transferTo(currentAccount, savedId, toDialogId);
++            if (done != null) {
++                done.run(null);
++            }
++            final BaseFragment lastFragment = LaunchActivity.getSafeLastFragment();
++            if (lastFragment != null) {
++                BulletinFactory.of(lastFragment)
++                    .createSimpleBulletin(R.raw.forward, getString(R.string.Gift2TransferredTitle), AndroidUtilities.replaceTags(formatString(R.string.Gift2TransferredText, giftName, DialogObject.getShortName(toDialogId))))
++                    .ignoreDetach()
++                    .show();
++            }
++        }, 700);
++    }
++
++    private void visualToggleShow() {
++        if (savedStarGift == null) return;
++        final boolean unsave = !savedStarGift.unsaved;
++        org.telegram.owpengram.VisualStars.setUnsaved(currentAccount, savedStarGift.saved_id, unsave);
++        savedStarGift.unsaved = unsave;
++        dismiss();
++        final BaseFragment lastFragment = LaunchActivity.getSafeLastFragment();
++        if (lastFragment != null) {
++            BulletinFactory.of(lastFragment)
++                .createSimpleBulletin(R.raw.contact_check, getString(unsave ? R.string.Gift2MadePrivateTitle : R.string.Gift2MadePublicTitle))
++                .ignoreDetach()
++                .show();
++        }
++    }
++
++    /**
++     * A visual purchase goes through the same screens as a real one: the form "request", the confirmation alert with the
++     * balance cloud, the loading button, then the usual success path (lot leaves the list, bulletin, confetti).
++     * Only the payment itself is local.
++     */
++    private void performVisualBuy(TL_stars.TL_starGiftUnique gift, long to,
++                                  TLRPC.TL_textWithEntities message, boolean hideMyName,
++                                  GiftMessageBottomSheet messageSheet, AmountUtils.Currency currency) {
++        final boolean forMyself = to == UserConfig.getInstance(currentAccount).getClientUserId();
++        if (!forMyself && !DialogObject.isUserDialog(to)) {
++            android.widget.Toast.makeText(getContext(), "Визуальный подарок можно отправить только человеку", android.widget.Toast.LENGTH_LONG).show();
++            return;
++        }
++        button.setLoading(true);
++        if (messageSheet != null) {
++            messageSheet.setLoading(true);
++        }
++        // the pause a real payment form request takes
++        AndroidUtilities.runOnUIThread(() -> {
++            button.setLoading(false);
++            if (messageSheet != null) {
++                messageSheet.setLoading(false);
++            }
++            final PaymentFormState initial = PaymentFormState.visual(gift, currency);
++            final ResaleBuyTransferAlert alert = new ResaleBuyTransferAlert(getContext(), resourcesProvider, gift, initial, currentAccount, to, getGiftName(), false, (state, progress) -> {
++                progress.init();
++                // the pause a real payment takes
++                AndroidUtilities.runOnUIThread(() -> {
++                    progress.end();
++                    final boolean paid = forMyself ?
++                        org.telegram.owpengram.VisualStars.buy(currentAccount, gift, state.currency) :
++                        org.telegram.owpengram.VisualStars.sendTo(currentAccount, gift, to, state.currency);
++                    if (!paid) {
++                        android.widget.Toast.makeText(getContext(), "Недостаточно визуальных средств", android.widget.Toast.LENGTH_LONG).show();
++                        return;
++                    }
++                    finishBoughtGift(gift, to, messageSheet);
++                }, 1100);
++            });
++            alert.show();
++        }, 450);
++    }
++
++    private void finishBoughtGift(TL_stars.TL_starGiftUnique gift, long to, GiftMessageBottomSheet messageSheet) {
++        if (boughtGift != null) {
++            boughtGift.onBoughtGift(gift, to, messageSheet != null);
++        }
++        if (messageSheet != null) {
++            AndroidUtilities.runOnUIThread(messageSheet::dismiss);
++            skipDismissAnimation();
++        }
++        dismiss();
++    }
++
+     private void performBuyPressed(TL_stars.TL_starGiftUnique gift, long to,
+                                    AmountUtils.Currency currency,
+                                    TLRPC.TL_textWithEntities message, boolean hideMyName,
+                                    GiftMessageBottomSheet giftMessageBottomSheet
+     ) {
+ 
++        if (org.telegram.owpengram.VisualStars.isEnabled(currentAccount)) {
++            performVisualBuy(gift, to, message, hideMyName, giftMessageBottomSheet, currency);
++            return;
++        }
++
+         button.setLoading(true);
+         if (giftMessageBottomSheet != null) {
+             giftMessageBottomSheet.setLoading(true);
+@@ -8821,6 +9006,17 @@ public class StarGiftSheet extends BottomSheetWithRecyclerListView implements No
+         public final TLRPC.TL_payments_paymentFormStarGift form;
+         public final AmountUtils.Amount amount;
+ 
++        private PaymentFormState(AmountUtils.Currency currency, AmountUtils.Amount amount) {
++            this.currency = currency;
++            this.form = null;
++            this.amount = amount;
++        }
++
++        /** A local price quote for a visual purchase: there is no payment form. */
++        public static PaymentFormState visual(TL_stars.TL_starGiftUnique gift, AmountUtils.Currency currency) {
++            return new PaymentFormState(currency, org.telegram.owpengram.VisualStars.price(gift, currency));
++        }
++
+         public PaymentFormState(
+                 AmountUtils.Currency currency,
+                 TLRPC.TL_payments_paymentFormStarGift paymentForm
+@@ -9060,6 +9256,17 @@ public class StarGiftSheet extends BottomSheetWithRecyclerListView implements No
+                 lastPositiveButtonProgress.init();
+ 
+                 if (loadingForms.add(currency)) {
++                    if (org.telegram.owpengram.VisualStars.isEnabled(currentAccount)) {
++                        // visual mode: the quote is local, after the pause a real form request takes
++                        AndroidUtilities.runOnUIThread(() -> {
++                            if (lastPositiveButtonProgress != null && currency == selectedCurrency) {
++                                lastPositiveButtonProgress.end();
++                            }
++                            loadingForms.remove(currency);
++                            forms.put(currency, PaymentFormState.visual(gift, currency));
++                            onUpdateCurrency(true);
++                        }, 450);
++                    } else {
+                     StarsController.getInstance(currentAccount, currency).getResellingGiftForm(gift, dialogId, form -> {
+                         if (lastPositiveButtonProgress != null && currency == selectedCurrency) {
+                             lastPositiveButtonProgress.end();
+@@ -9070,6 +9277,7 @@ public class StarGiftSheet extends BottomSheetWithRecyclerListView implements No
+                             onUpdateCurrency(true);
+                         }
+                     });
++                    }
+                 }
+             }
+         }
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Stars/StarsController.java b/TMessagesProj/src/main/java/org/telegram/ui/Stars/StarsController.java
+index 210d43f7..5fa43f4c 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Stars/StarsController.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Stars/StarsController.java
+@@ -215,6 +215,12 @@ public class StarsController {
+                     MessagesController.getInstance(currentAccount).putChats(r.chats, false);
+ 
+                     if (transactions[ALL_TRANSACTIONS].isEmpty()) {
++                        if (org.telegram.owpengram.VisualStars.isEnabled(currentAccount)) {
++                            for (TL_stars.StarsTransaction t : org.telegram.owpengram.VisualStars.getTransactions(currentAccount, ton)) {
++                                transactions[ALL_TRANSACTIONS].add(t);
++                                transactions[t.amount.amount > 0 ? INCOMING_TRANSACTIONS : OUTGOING_TRANSACTIONS].add(t);
++                            }
++                        }
+                         for (TL_stars.StarsTransaction t : r.history) {
+                             transactions[ALL_TRANSACTIONS].add(t);
+                             transactions[t.amount.amount > 0 ? INCOMING_TRANSACTIONS : OUTGOING_TRANSACTIONS].add(t);
+@@ -261,6 +267,12 @@ public class StarsController {
+                 }
+             }));
+         }
++        if (!ton && org.telegram.owpengram.VisualStars.isEnabled(currentAccount)) {
++            return TL_stars.StarsAmount.ofStars(org.telegram.owpengram.VisualStars.getBalance(currentAccount));
++        }
++        if (ton && org.telegram.owpengram.VisualStars.isEnabled(currentAccount)) {
++            return AmountUtils.Amount.fromNano(org.telegram.owpengram.VisualStars.getTonNano(currentAccount), AmountUtils.Currency.TON).toTl();
++        }
+         if (withMinus && minus > 0) {
+             AmountUtils.Amount b = AmountUtils.Amount.ofSafe(balance);
+             return AmountUtils.Amount.fromDecimal(Math.max(0, b.asDecimal() - minus), b.currency).toTl();
+@@ -303,7 +315,7 @@ public class StarsController {
+     }
+ 
+     public boolean balanceAvailable() {
+-        return balanceLoaded;
++        return balanceLoaded || org.telegram.owpengram.VisualStars.isEnabled(currentAccount);
+     }
+ 
+     private boolean optionsLoading, optionsLoaded;
+@@ -631,6 +643,13 @@ public class StarsController {
+                 MessagesController.getInstance(currentAccount).putUsers(r.users, false);
+                 MessagesController.getInstance(currentAccount).putChats(r.chats, false);
+ 
++                if (transactions[type].isEmpty() && org.telegram.owpengram.VisualStars.isEnabled(currentAccount)) {
++                    for (TL_stars.StarsTransaction t : org.telegram.owpengram.VisualStars.getTransactions(currentAccount, ton)) {
++                        if (type == INCOMING_TRANSACTIONS && t.amount.amount <= 0) continue;
++                        if (type == OUTGOING_TRANSACTIONS && t.amount.amount >= 0) continue;
++                        transactions[type].add(t);
++                    }
++                }
+                 transactions[type].addAll(r.history);
+                 transactionsExist[type] = !transactions[type].isEmpty() || transactionsExist[type];
+                 endReached[type] = (r.flags & 1) == 0;
+@@ -2653,6 +2672,14 @@ public class StarsController {
+             return;
+         }
+ 
++        if (org.telegram.owpengram.VisualStars.isEnabled(currentAccount)) {
++            android.widget.Toast.makeText(context, "Выключите визуальные звёзды, чтобы купить настоящий подарок", android.widget.Toast.LENGTH_LONG).show();
++            if (whenDone != null) {
++                whenDone.run(false, null);
++            }
++            return;
++        }
++
+         if (!balanceAvailable()) {
+             getBalance(() -> {
+                 if (!balanceAvailable()) {
+@@ -3750,9 +3777,25 @@ public class StarsController {
+                     if (first) {
+                         gifts.clear();
+                     }
+-                    gifts.addAll(rez.gifts);
++                    final java.util.List<TL_stars.SavedStarGift> kept = org.telegram.owpengram.VisualStars.withoutHidden(currentAccount, rez.gifts);
++                    gifts.addAll(kept);
+                     lastOffset = rez.next_offset;
+-                    totalCount = rez.count;
++                    totalCount = rez.count - (rez.gifts.size() - kept.size());
++                    if (craftingGiftId == 0 && !isCollection && (dialogId == 0 || dialogId == UserConfig.getInstance(currentAccount).getClientUserId())) {
++                        final ArrayList<TL_stars.SavedStarGift> visual = org.telegram.owpengram.VisualStars.getGifts(currentAccount);
++                        if (first) {
++                            gifts.addAll(0, visual);
++                        }
++                        totalCount += visual.size();
++                    }
++                    if (craftingGiftId == 0 && !isCollection && dialogId > 0 && dialogId != UserConfig.getInstance(currentAccount).getClientUserId()) {
++                        // gifts that were handed to this person visually
++                        final ArrayList<TL_stars.SavedStarGift> given = org.telegram.owpengram.VisualStars.getGiven(currentAccount, dialogId);
++                        if (first) {
++                            gifts.addAll(0, given);
++                        }
++                        totalCount += given.size();
++                    }
+                     chat_notifications_enabled = (rez.flags & 2) != 0 ? rez.chat_notifications_enabled : null;
+                     endReached = gifts.size() > totalCount || lastOffset == null;
+                 } else {
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/VisualStarsActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/VisualStarsActivity.java
+new file mode 100644
+index 00000000..95b9983e
+--- /dev/null
++++ b/TMessagesProj/src/main/java/org/telegram/ui/VisualStarsActivity.java
+@@ -0,0 +1,176 @@
++package org.telegram.ui;
++
++import android.text.InputType;
++import android.view.View;
++import android.widget.EditText;
++
++import org.telegram.messenger.R;
++import org.telegram.messenger.utils.tlutils.AmountUtils;
++import org.telegram.owpengram.VisualStars;
++import org.telegram.ui.ActionBar.AlertDialog;
++import org.telegram.ui.ActionBar.Theme;
++import org.telegram.ui.Components.UItem;
++import org.telegram.ui.Components.UniversalAdapter;
++import org.telegram.ui.Components.UniversalFragment;
++
++import java.math.BigInteger;
++import java.util.ArrayList;
++
++/** Opened by a long press on the version text at the bottom of the settings. */
++public class VisualStarsActivity extends UniversalFragment {
++    /** effectively unlimited; the cap only exists so the long balance can never overflow */
++    private static final long CAP = 1_000_000_000_000_000_000L;
++    private static final long TON_CAP = Long.MAX_VALUE / 2;
++    private static final long NANO = 1_000_000_000L;
++    private static final int HISTORY_ID = 1000;
++
++    private ArrayList<VisualStars.HistoryEntry> history = new ArrayList<>();
++
++    @Override
++    protected CharSequence getTitle() {
++        return "Визуал звезды";
++    }
++
++    private static String fmt(long v) {
++        return String.format("%,d", v).replace(',', ' ');
++    }
++
++    private static String typeName(String type) {
++        switch (type) {
++            case "buy": return "Куплено";
++            case "take": return "Забрано";
++            case "send": return "Отправлено другу";
++            case "transfer": return "Передано";
++            case "sell": return "Выставлено на продажу";
++            case "unlist": return "Снято с продажи";
++        }
++        return type;
++    }
++
++    @Override
++    protected void fillItems(ArrayList<UItem> items, UniversalAdapter adapter) {
++        items.add(UItem.asHeader("Визуал звезды"));
++        items.add(UItem.asButton(1, R.drawable.settings_stars, "Визуальные звёзды",
++            VisualStars.isEnabled(currentAccount) ? "Включено" : "Выключено"));
++        items.add(UItem.asButton(2, R.drawable.settings_stars, "Выдать звёзды", fmt(VisualStars.getBalance(currentAccount))));
++        items.add(UItem.asButton(10, R.drawable.settings_stars, "Выдать Gram",
++            AmountUtils.Amount.fromNano(VisualStars.getTonNano(currentAccount), AmountUtils.Currency.TON).asFormatString()));
++        items.add(UItem.asShadow(null));
++
++        items.add(UItem.asHeader("Быстро добавить"));
++        items.add(UItem.asButton(4, R.drawable.settings_stars, "+ 1 000 звёзд"));
++        items.add(UItem.asButton(5, R.drawable.settings_stars, "+ 10 000 звёзд"));
++        items.add(UItem.asButton(6, R.drawable.settings_stars, "+ 100 000 звёзд"));
++        items.add(UItem.asButton(9, R.drawable.settings_stars, "+ 1 000 000 000 звёзд"));
++        items.add(UItem.asButton(11, R.drawable.settings_stars, "+ 10 Gram"));
++        items.add(UItem.asButton(12, R.drawable.settings_stars, "+ 100 Gram"));
++        items.add(UItem.asButton(7, R.drawable.msg_delete, "Обнулить звёзды"));
++        items.add(UItem.asButton(13, R.drawable.msg_delete, "Обнулить Gram"));
++        items.add(UItem.asShadow(null));
++
++        items.add(UItem.asHeader("Покупка"));
++        items.add(UItem.asButton(8, R.drawable.msg_send, "Сообщение в чате с продавцом",
++            VisualStars.isChatMessageEnabled(currentAccount) ? "Включено" : "Выключено"));
++        items.add(UItem.asButton(3, R.drawable.msg_delete, "Очистить визуальные подарки"));
++        items.add(UItem.asShadow("Визуальные звёзды и Gram отображаются только в этом приложении. Настоящие деньги не тратятся, а подарки за них видны в профиле только локально."));
++
++        history = VisualStars.getHistory(currentAccount);
++        if (!history.isEmpty()) {
++            items.add(UItem.asHeader("История (нажмите, чтобы вернуть покупку)"));
++            for (int i = 0; i < history.size() && i < 30; i++) {
++                final VisualStars.HistoryEntry e = history.get(i);
++                final String price = e.nano > 0 ?
++                    AmountUtils.Amount.fromNano(e.nano, e.ton ? AmountUtils.Currency.TON : AmountUtils.Currency.STARS).formatAsDecimalSpaced() : "";
++                items.add(UItem.asButton(HISTORY_ID + i, R.drawable.msg_send, typeName(e.type) + ": " + e.name, price));
++            }
++            items.add(UItem.asButton(14, R.drawable.msg_delete, "Очистить историю"));
++            items.add(UItem.asShadow(null));
++        }
++    }
++
++    private void addStars(long delta) {
++        final long now = VisualStars.getBalance(currentAccount);
++        VisualStars.setBalance(currentAccount, delta > CAP - now ? CAP : now + delta);
++        listView.adapter.update(true);
++    }
++
++    private void addTon(long deltaNano) {
++        final long now = VisualStars.getTonNano(currentAccount);
++        VisualStars.setTonNano(currentAccount, deltaNano > TON_CAP - now ? TON_CAP : now + deltaNano);
++        listView.adapter.update(true);
++    }
++
++    @Override
++    protected void onClick(UItem item, View view, int position, float x, float y) {
++        if (item.id == 1) {
++            VisualStars.setEnabled(currentAccount, !VisualStars.isEnabled(currentAccount));
++            listView.adapter.update(true);
++        } else if (item.id == 2 || item.id == 10) {
++            final boolean ton = item.id == 10;
++            EditText input = new EditText(getParentActivity());
++            input.setInputType(ton ? (InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL) : InputType.TYPE_CLASS_NUMBER);
++            input.setTextColor(Theme.getColor(Theme.key_dialogTextBlack));
++            showDialog(new AlertDialog.Builder(getParentActivity())
++                .setTitle(ton ? "Сколько Gram?" : "Сколько звёзд?")
++                .setView(input)
++                .setPositiveButton("Выдать", (d, w) -> {
++                    try {
++                        final String text = input.getText().toString().replaceAll("\\s", "").replace(',', '.');
++                        if (ton) {
++                            final AmountUtils.Amount a = AmountUtils.Amount.fromDecimal(text, AmountUtils.Currency.TON);
++                            VisualStars.setTonNano(currentAccount, a == null ? TON_CAP : Math.min(TON_CAP, a.asNano()));
++                        } else {
++                            final BigInteger v = new BigInteger(text);
++                            VisualStars.setBalance(currentAccount, v.compareTo(BigInteger.valueOf(CAP)) > 0 ? CAP : v.longValue());
++                        }
++                        listView.adapter.update(true);
++                    } catch (NumberFormatException ignore) {}
++                })
++                .setNegativeButton("Отмена", null)
++                .create());
++        } else if (item.id == 3) {
++            VisualStars.clearGifts(currentAccount);
++        } else if (item.id == 4) {
++            addStars(1_000);
++        } else if (item.id == 5) {
++            addStars(10_000);
++        } else if (item.id == 6) {
++            addStars(100_000);
++        } else if (item.id == 9) {
++            addStars(1_000_000_000L);
++        } else if (item.id == 11) {
++            addTon(10 * NANO);
++        } else if (item.id == 12) {
++            addTon(100 * NANO);
++        } else if (item.id == 7) {
++            VisualStars.setBalance(currentAccount, 0);
++            listView.adapter.update(true);
++        } else if (item.id == 13) {
++            VisualStars.setTonNano(currentAccount, 0);
++            listView.adapter.update(true);
++        } else if (item.id == 8) {
++            VisualStars.setChatMessageEnabled(currentAccount, !VisualStars.isChatMessageEnabled(currentAccount));
++            listView.adapter.update(true);
++        } else if (item.id == 14) {
++            VisualStars.clearHistory(currentAccount);
++            listView.adapter.update(true);
++        } else if (item.id >= HISTORY_ID && item.id < HISTORY_ID + history.size()) {
++            final VisualStars.HistoryEntry e = history.get(item.id - HISTORY_ID);
++            if (!"buy".equals(e.type) && !"send".equals(e.type) && !"take".equals(e.type)) return;
++            showDialog(new AlertDialog.Builder(getParentActivity())
++                .setTitle("Вернуть покупку?")
++                .setMessage("take".equals(e.type) ? e.name + ": подарок вернётся к прежнему владельцу." : e.name + ": деньги вернутся на баланс, подарок снова появится у продавца и в маркете.")
++                .setPositiveButton("Вернуть", (d, w) -> {
++                    VisualStars.undo(currentAccount, e);
++                    listView.adapter.update(true);
++                })
++                .setNegativeButton("Отмена", null)
++                .create());
++        }
++    }
++
++    @Override
++    protected boolean onLongClick(UItem item, View view, int position, float x, float y) {
++        return false;
++    }
++}
